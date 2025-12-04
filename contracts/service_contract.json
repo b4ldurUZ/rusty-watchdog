@@ -1,0 +1,14 @@
+{
+  "endpoints": [
+    {
+      "method": "GET",
+      "path_regex": "^/api/v1/items/\\d+$",
+      "allowed_statuses": [200, 404]
+    },
+    {
+      "method": "POST",
+      "path_regex": "^/api/v1/items$",
+      "allowed_statuses": [201, 400]
+    }
+  ]
+}
