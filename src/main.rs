@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use openapiv3::OpenAPI;
 use regex::Regex;
-use serde::Deserialize;
-use serde_json::Value; // <--- neu
+use serde_json::Value;
 use tokio::fs::File;
 use tokio::io::{AsyncBufReadExt, BufReader, SeekFrom};
 use tokio::io::AsyncSeekExt;
@@ -16,41 +16,27 @@ struct Args {
 	#[arg(long, default_value = "-")]
 	log: String,
 
-	/// Pfad zum Contract JSON
-	#[arg(long, default_value = "contracts/service_contract.json")]
+	/// Pfad zum OpenAPI Contract (JSON oder YAML)
+	#[arg(long, default_value = "contracts/openapi.yaml")]
 	contract: PathBuf,
 }
 
-#[derive(Deserialize)]
 struct Contract {
 	endpoints: Vec<Endpoint>,
 }
 
-#[derive(Deserialize)]
 struct Endpoint {
 	method: String,
 	path_regex: String,
 	allowed_statuses: Vec<u16>,
-	#[serde(skip)]
-	compiled: Option<Regex>,
+	compiled: Regex,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
 	let args = Args::parse();
 
-	let contract: Contract = {
-		let data = tokio::fs::read(&args.contract)
-			.await
-			.with_context(|| format!("failed to read contract file {:?}", args.contract))?;
-		let mut c: Contract = serde_json::from_slice(&data).context("invalid contract JSON")?;
-		for ep in &mut c.endpoints {
-			ep.compiled = Some(Regex::new(&ep.path_regex).with_context(|| {
-				format!("invalid path_regex '{}' in contract", ep.path_regex)
-			})?);
-		}
-		c
-	};
+	let contract = load_openapi_contract(&args.contract).await?;
 
 	if args.log == "-" {
 		// read from stdin
@@ -71,6 +57,105 @@ async fn main() -> Result<()> {
 	}
 
 	Ok(())
+}
+
+async fn load_openapi_contract(path: &PathBuf) -> Result<Contract> {
+	let data = tokio::fs::read_to_string(path)
+		.await
+		.with_context(|| format!("failed to read contract file {:?}", path))?;
+
+	// Try to parse as YAML first, then JSON
+	let openapi: OpenAPI = if path.extension().and_then(|s| s.to_str()) == Some("json") {
+		serde_json::from_str(&data).context("invalid OpenAPI JSON")?
+	} else {
+		serde_yaml::from_str(&data).context("invalid OpenAPI YAML")?
+	};
+
+	let mut endpoints = Vec::new();
+
+	// Extract endpoints from OpenAPI paths
+	for (path_pattern, path_item) in &openapi.paths.paths {
+		let operations = vec![
+			("GET", &path_item.get),
+			("POST", &path_item.post),
+			("PUT", &path_item.put),
+			("DELETE", &path_item.delete),
+			("PATCH", &path_item.patch),
+			("HEAD", &path_item.head),
+			("OPTIONS", &path_item.options),
+			("TRACE", &path_item.trace),
+		];
+
+		for (method, operation_ref) in operations {
+			if let Some(operation) = operation_ref {
+				// Convert OpenAPI path pattern to regex
+				// OpenAPI uses {param} for path parameters, convert to regex
+				let regex_pattern = convert_openapi_path_to_regex(path_pattern);
+				let compiled = Regex::new(&regex_pattern)
+					.with_context(|| format!("invalid path pattern '{}' converted to regex '{}'", path_pattern, regex_pattern))?;
+
+				// Extract allowed status codes from responses
+				let mut allowed_statuses = Vec::new();
+				for (status_code, _) in &operation.responses.responses {
+					if let Some(code) = parse_status_code(status_code) {
+						allowed_statuses.push(code);
+					}
+				}
+
+				// If no explicit status codes, allow common success codes
+				if allowed_statuses.is_empty() {
+					allowed_statuses = vec![200, 201, 204];
+				}
+
+				endpoints.push(Endpoint {
+					method: method.to_string(),
+					path_regex: regex_pattern.clone(),
+					allowed_statuses,
+					compiled,
+				});
+			}
+		}
+	}
+
+	Ok(Contract { endpoints })
+}
+
+fn convert_openapi_path_to_regex(openapi_path: &str) -> String {
+	// Convert OpenAPI path like /api/v1/items/{id} to regex ^/api/v1/items/[^/]+$
+	let mut regex = String::from("^");
+	let mut chars = openapi_path.chars().peekable();
+	
+	while let Some(ch) = chars.next() {
+		if ch == '{' {
+			// Skip until closing brace
+			while let Some(c) = chars.next() {
+				if c == '}' {
+					break;
+				}
+			}
+			// Replace parameter with regex pattern
+			regex.push_str("[^/]+");
+		} else {
+			// Escape regex special characters
+			match ch {
+				'.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '|' | '\\' => {
+					regex.push('\\');
+					regex.push(ch);
+				}
+				_ => regex.push(ch),
+			}
+		}
+	}
+	
+	regex.push('$');
+	regex
+}
+
+fn parse_status_code(status: &openapiv3::StatusCode) -> Option<u16> {
+	match status {
+		openapiv3::StatusCode::Code(code) => Some(*code as u16),
+		openapiv3::StatusCode::Range(_) => None, // Ignore ranges like 2XX, 4XX
+	}
 }
 
 async fn tail_reader<R: tokio::io::AsyncRead + Unpin>(mut reader: BufReader<R>, contract: &Contract) -> Result<()> {
@@ -148,10 +233,8 @@ async fn tail_reader<R: tokio::io::AsyncRead + Unpin>(mut reader: BufReader<R>, 
 fn is_allowed(method: &str, path: &str, status: u16, contract: &Contract) -> bool {
 	for ep in &contract.endpoints {
 		if ep.method.eq_ignore_ascii_case(method) {
-			if let Some(re) = &ep.compiled {
-				if re.is_match(path) {
-					return ep.allowed_statuses.iter().any(|&s| s == status);
-				}
+			if ep.compiled.is_match(path) {
+				return ep.allowed_statuses.iter().any(|&s| s == status);
 			}
 		}
 	}

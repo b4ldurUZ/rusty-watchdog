@@ -1,0 +1,32 @@
+openapi: 3.0.0
+info:
+  title: Sample API
+  version: 1.0.0
+paths:
+  /api/v1/items/{id}:
+    get:
+      summary: Get item by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Success
+        '404':
+          description: Not found
+  /api/v1/items:
+    get:
+      summary: List items
+      responses:
+        '200':
+          description: Success
+    post:
+      summary: Create item
+      responses:
+        '201':
+          description: Created
+        '400':
+          description: Bad request
