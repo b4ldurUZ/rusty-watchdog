@@ -74,7 +74,13 @@ async fn load_openapi_contract(path: &PathBuf) -> Result<Contract> {
 	let mut endpoints = Vec::new();
 
 	// Extract endpoints from OpenAPI paths
-	for (path_pattern, path_item) in &openapi.paths.paths {
+	for (path_pattern, path_item_ref) in openapi.paths.iter() {
+		// Dereference ReferenceOr to get PathItem
+		let path_item = match path_item_ref {
+			openapiv3::ReferenceOr::Item(item) => item,
+			openapiv3::ReferenceOr::Reference { .. } => continue, // Skip references for now
+		};
+
 		let operations = vec![
 			("GET", &path_item.get),
 			("POST", &path_item.post),
@@ -153,7 +159,7 @@ fn convert_openapi_path_to_regex(openapi_path: &str) -> String {
 
 fn parse_status_code(status: &openapiv3::StatusCode) -> Option<u16> {
 	match status {
-		openapiv3::StatusCode::Code(code) => Some(*code as u16),
+		openapiv3::StatusCode::Code(code) => Some(*code),
 		openapiv3::StatusCode::Range(_) => None, // Ignore ranges like 2XX, 4XX
 	}
 }
